@@ -2,7 +2,6 @@ import asyncio
 from utils.websocket_utils import broadcast_log
 import json
 from typing import AsyncGenerator, Dict, Any
-from start_app import set_up_environment
 
 
 def execute_tool_call(tool_call, service_id, log_service_id=None):
@@ -13,21 +12,47 @@ def execute_tool_call(tool_call, service_id, log_service_id=None):
     
     print(f"Executing tool: {function_name} with arguments: {arguments}")
     
-    # Import tool functions
-    from run_command import run_command
-    from generate_files import create_file_and_add_code, read_file
-    from start_app import start_app
-    from expose_endpoint import expose_endpoint
-    
     # CRITICAL FIX: Always use the service_id passed to this function, not from arguments
     # The model might hallucinate names, so we override with the real UUID
     if 'service_id' in arguments:
         print(f"[DEBUG] Overriding service_id argument '{arguments['service_id']}' with actual service_id: {service_id}")
         arguments['service_id'] = service_id
     
+    # PATH VALIDATION: Fix common path mistakes
+    if 'file_path' in arguments:
+        file_path = arguments['file_path']
+        # Fix common mistakes
+        if file_path.startswith('~/tmp/'):
+            arguments['file_path'] = file_path.replace('~/tmp/', '/tmp/')
+            print(f"[PATH FIX] Corrected path: {file_path} -> {arguments['file_path']}")
+        elif file_path.startswith('./tmp/'):
+            arguments['file_path'] = file_path.replace('./tmp/', '/tmp/')
+            print(f"[PATH FIX] Corrected path: {file_path} -> {arguments['file_path']}")
+        elif not file_path.startswith('/tmp/'):
+            # If it doesn't start with /tmp/, prepend it
+            arguments['file_path'] = '/tmp/my-project/' + file_path.lstrip('/')
+            print(f"[PATH FIX] Corrected path: {file_path} -> {arguments['file_path']}")
+    
+    # COMMAND VALIDATION: Fix cd commands
+    if 'command' in arguments:
+        command = arguments['command']
+        # Replace cd tmp with cd /tmp
+        if 'cd tmp' in command and 'cd /tmp' not in command:
+            arguments['command'] = command.replace('cd tmp', 'cd /tmp')
+            print(f"[COMMAND FIX] Corrected command: cd tmp -> cd /tmp")
+        # Replace cd ~/tmp with cd /tmp
+        if 'cd ~/tmp' in command:
+            arguments['command'] = command.replace('cd ~/tmp', 'cd /tmp')
+            print(f"[COMMAND FIX] Corrected command: cd ~/tmp -> cd /tmp")
+    
+    # Import tool functions
+    from run_command import run_command
+    from generate_files import create_file_and_add_code, read_file
+    from start_app import start_app
+    from expose_endpoint import expose_endpoint
+    
     # Map function names to actual functions
     function_map = {
-        "set_up_environment": set_up_environment,
         "run_command": run_command,
         "create_file_and_add_code": create_file_and_add_code,
         "read_file": read_file,
@@ -127,6 +152,7 @@ async def process_chat_with_tools_streaming(
     all_tool_results = []
     current_service_id = service_id
     conversation_messages = messages_dict.copy()
+    print(f"Initial conversation messages: {conversation_messages}")
     consecutive_errors = 0  # Track consecutive errors
     
     # Single system prompt - prepend service_id info
@@ -141,26 +167,32 @@ CRITICAL RULES:
 - ALWAYS use tools to perform actions rather than describing them
 - Only provide a final summary AFTER all tools have been executed
 
+PROJECT PATH RULES (CRITICAL):
+- The project is ALWAYS at: /tmp/my-project
+- NEVER use relative paths like ~/tmp or ./tmp
+- NEVER create nested tmp directories (tmp/tmp/tmp)
+- ALL file paths MUST start with /tmp/my-project/
+- Examples: /tmp/my-project/src/App.tsx, /tmp/my-project/vite.config.js
+- When using run_command, use absolute paths or combine commands: cd /tmp/my-project && npm install
+- NEVER run commands like: cd tmp (this creates nested directories!)
+
 TOOLS:
-1. set_up_environment - Set up the sandbox environment with necessary installations
-2. run_command - Execute shell commands in the sandbox
-3. read_file - Read contents of files in the sandbox
-4. create_file_and_add_code - Create or modify files in the sandbox
-5. start_app - Start the React application in the sandbox and expose the endpoint
+1. run_command - Execute shell commands in the sandbox (use absolute paths!)
+2. read_file - Read contents of files in the sandbox (use /tmp/my-project/... paths)
+3. create_file_and_add_code - Create or modify files in the sandbox (use /tmp/my-project/... paths)
+4. start_app - Start the React application in the sandbox and expose the endpoint
 
 The environment resets with every command you make. When running shell commands, you must combine and run all commands as a single command string.
 Only create files or projects in the /tmp directory.
 
-When the user asks you to create something:
+IMPORTANT: Follow the user's EXACT instructions. Read their request carefully and do ONLY what they ask for. Do not add features or make changes they didn't request.
 
-1. Use set_up_environment (ONLY ONCE at start)
-2. Call read_file to get the current value of any files you need to modify. That way you're not just overriding files blindly.
-3. Call create_file_and_add_code to modify files as needed (repeat as needed for all files). Only make the specific update requested, and leave the remaining code. If the file already has functionality, don't override it unless requested.
-4. After all files are created, call start_app (ONLY ONCE). Do not try to run your own separate start commands.
-5. Provide a brief summary with the URL
+Common workflows:
+- To modify a file: read_file first, then create_file_and_add_code with the specific changes requested
+- To start the app: call start_app (only if user requests it)
+- To run commands: use run_command with absolute paths
 
 DO NOT describe your plan - execute it directly with tools."""
-    
     conversation_messages.insert(0, {"role": "system", "content": system_prompt})
     
     try:

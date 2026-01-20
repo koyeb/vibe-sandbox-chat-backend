@@ -205,7 +205,7 @@ export default defineConfig({
             {"port": 80, "command": "npm run dev"}
         )
 
-        # Use the background command runner
+        # Use the background command runner with absolute path (no cd needed)
         start_result = run_background_command(
             service_id, 
             'cd /tmp/my-project && npm run dev -- --host 0.0.0.0 --port 80',

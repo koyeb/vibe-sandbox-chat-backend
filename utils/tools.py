@@ -5,25 +5,8 @@ tools = [
     {
         "type": "function",
         "function": {
-            "name": "set_up_environment",
-            "description": "Set up the complete development environment with Node.js, npm, and create a React + Vite project with Tailwind CSS in /tmp/my-project. Run this ONLY ONCE at the start.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "service_id": {
-                        "type": "string",
-                        "description": "The service ID of the sandbox"
-                    }
-                },
-                "required": ["service_id"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "run_command",
-            "description": "Execute a shell command in the sandbox. The environment resets between commands, so combine related commands with && or ;",
+            "description": "Execute a shell command in the sandbox. IMPORTANT: Always use absolute paths (e.g., /root/tmp/my-project/...) instead of cd commands. The environment resets between commands, so combine related commands with && or ;. Create directories with 'mkdir -p' before using them.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -33,7 +16,7 @@ tools = [
                     },
                     "command": {
                         "type": "string",
-                        "description": "The shell command to execute"
+                        "description": "The shell command to execute. Use absolute paths like /root/tmp/my-project instead of relative paths."
                     }
                 },
                 "required": ["service_id", "command"]
@@ -44,7 +27,7 @@ tools = [
         "type": "function",
         "function": {
             "name": "create_file_and_add_code",
-            "description": "Create or overwrite a file with the provided code content. Use ONLY for files in /tmp/my-project",
+            "description": "Create or overwrite a file with the provided code content. Automatically creates parent directories if needed. Use absolute paths like /root/tmp/my-project/src/App.jsx",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -54,7 +37,7 @@ tools = [
                     },
                     "file_path": {
                         "type": "string",
-                        "description": "Full path to the file (must be in /tmp/my-project)"
+                        "description": "Absolute path to the file (e.g., /root/tmp/my-project/src/App.jsx)"
                     },
                     "code": {
                         "type": "string",
@@ -79,7 +62,7 @@ tools = [
                     },
                     "file_path": {
                         "type": "string",
-                        "description": "Full path to the file (must be in /tmp/my-project)"
+                        "description": "Absolute path to the file (e.g., /root/tmp/my-project/src/App.jsx)"
                     }
                 },
                 "required": ["service_id", "file_path"]

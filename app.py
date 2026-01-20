@@ -4,12 +4,11 @@ from pydantic import BaseModel
 from huggingface_hub import InferenceClient
 import json
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import os
 from utils.tools import tools
-
 
 # Import model configuration
 from model_config import AVAILABLE_MODELS, MODEL_ROUTING
@@ -24,6 +23,7 @@ except ImportError as e:
         return f"https://sandbox-{service_id}.koyeb.app"
 
 from sandbox_agent import process_chat_with_tools_streaming
+from create_sandbox import create_sandbox_client
 from delete_sandbox import delete_sandbox
 from utils.websocket_utils import add_log_connection, remove_log_connection, log_connections, process_queued_logs, get_queue_size
 
@@ -48,6 +48,10 @@ class ChatRequest(BaseModel):
     messages: List[Message]
     serviceId: Optional[str] = None
 
+class CreateSandboxRequest(BaseModel):
+    image: str = "koyeb/sandbox"
+    name: str = "example-sandbox"
+
 class DeleteRequest(BaseModel):
     serviceId: str
 
@@ -71,69 +75,142 @@ def create_inference_client(model: str) -> tuple[InferenceClient, Optional[str]]
         client = InferenceClient(model, token=HF_TOKEN)
         return client, None
 
-@app.post("/chat")
-async def generate_chat(request: ChatRequest):
-    """Streaming chat endpoint"""
-    
-    async def event_generator() -> AsyncGenerator[str, None]:
-        # Create client based on model routing
-        client, endpoint_url = create_inference_client(request.model)
+@app.post("/sandbox")
+async def create_sandbox(request: CreateSandboxRequest):
+    """Create a new sandbox and return the service ID"""
+    try:
+        print(f"Creating sandbox with image: {request.image}, name: {request.name}")
+        service_id = create_sandbox_client(image=request.image, name=request.name)
         
-        if endpoint_url:
-            print(f"Using external endpoint for {request.model}: {endpoint_url}")
-        else:
-            print(f"Using local HF Inference API for {request.model}")
-        
-        # Prepare messages
-        messages_dict = [{"role": msg.role, "content": msg.content} for msg in request.messages]
-        
-        try:
-            # Stream the response
-            async for chunk in process_chat_with_tools_streaming(
-                client=client,
-                messages_dict=messages_dict,
-                tools=tools,
-                service_id=request.serviceId,
-                max_iterations=10,
-                log_service_id=request.serviceId,
-                model=request.model
-            ):
-                # Send as Server-Sent Events (SSE) format
-                yield f"data: {json.dumps(chunk)}\n\n"
-                
-        except Exception as e:
-            print(f"Error processing chat: {e}")
-            error_chunk = {
-                "type": "error",
-                "error": str(e),
-                "model": request.model,
-                "message": f"Error connecting to {request.model}" + (f" endpoint ({endpoint_url})" if endpoint_url else "")
+        if not service_id:
+            return {
+                "success": False,
+                "error": "Failed to create sandbox - no service ID returned"
             }
-            yield f"data: {json.dumps(error_chunk)}\n\n"
         
-        # Send final done message
-        done_chunk = {
-            "type": "done",
-            "model": request.model
+        return {
+            "success": True,
+            "serviceId": service_id,
+            "message": f"Sandbox created successfully"
         }
-        yield f"data: {json.dumps(done_chunk)}\n\n"
+    except Exception as e:
+        print(f"Error creating sandbox: {e}")
+        import traceback
+        traceback.print_exc()
+        return {
+            "success": False,
+            "error": str(e)
+        }
+
+@app.websocket("/ws/chat/{serviceId}")
+async def websocket_chat_endpoint(websocket: WebSocket, serviceId: str):
+    """WebSocket endpoint for streaming chat with tool execution"""
+    await websocket.accept()
+    print(f"[WebSocket Chat] New connection for sandbox: {serviceId}")
     
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"  # Disable nginx buffering
-        }
-    )
+    try:
+        # Send connection confirmation
+        await websocket.send_json({
+            "type": "connection",
+            "message": f"Connected to sandbox {serviceId}",
+            "serviceId": serviceId
+        })
+        
+        # Listen for messages
+        while True:
+            # Receive message from client
+            data = await websocket.receive_json()
+            
+            print(f"[WebSocket Chat] Received message: {data}")
+            
+            # Extract chat parameters
+            model = data.get("model", "Qwen/Qwen2.5-7B-Instruct")
+            messages = data.get("messages", [])
+            max_iterations = data.get("max_iterations", 10)
+            
+            # Create inference client
+            client, endpoint_url = create_inference_client(model)
+            
+            if endpoint_url:
+                print(f"Using external endpoint for {model}: {endpoint_url}")
+            else:
+                print(f"Using local HF Inference API for {model}")
+            
+            # Convert messages to dict format
+            messages_dict = [
+                {"role": msg["role"], "content": msg["content"]} 
+                for msg in messages
+            ]
+            
+            # Skip processing if no messages
+            if not messages_dict:
+                print(f"[WebSocket Chat] No messages to process, skipping")
+                await websocket.send_json({
+                    "type": "error",
+                    "error": "No messages provided",
+                    "message": "Please provide at least one message"
+                })
+                continue
+            
+            # Stream the agent's work
+            try:
+                async for chunk in process_chat_with_tools_streaming(
+                    client=client,
+                    messages_dict=messages_dict,
+                    tools=tools,
+                    service_id=serviceId,
+                    max_iterations=max_iterations,
+                    log_service_id=serviceId,
+                    model=model
+                ):
+                    # Send each chunk to the client
+                    await websocket.send_json(chunk)
+                
+                # Send completion message
+                await websocket.send_json({
+                    "type": "done",
+                    "message": "Agent workflow completed",
+                    "serviceId": serviceId
+                })
+                
+            except Exception as e:
+                print(f"[WebSocket Chat] Error during processing: {e}")
+                import traceback
+                traceback.print_exc()
+                
+                await websocket.send_json({
+                    "type": "error",
+                    "error": str(e),
+                    "message": f"Error processing chat: {str(e)}"
+                })
+    
+    except WebSocketDisconnect:
+        print(f"[WebSocket Chat] Client disconnected from sandbox {serviceId}")
+    except Exception as e:
+        print(f"[WebSocket Chat] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "error": str(e)
+            })
+        except:
+            pass
+    finally:
+        try:
+            if websocket.client_state.name != "DISCONNECTED":
+                await websocket.close()
+                print(f"[WebSocket Chat] Closed connection for {serviceId}")
+        except Exception as e:
+            print(f"[WebSocket Chat] Error closing connection: {e}")
 
 @app.get("/file-structure")
 def get_file_structure(serviceId: str):
     from run_command import run_command
     
-    # Exclude node cache and show actual project files
-    command = "find /tmp -type f -o -type d | grep -v node-compile-cache | head -50"
+    # Exclude node cache and show actual project files with spaces between entries
+    command = "find /tmp -type f -o -type d | grep -v node-compile-cache | head -50 | tr '\\n' ' '"
     output = run_command(serviceId, command)
     return {"file_structure": output}
 
